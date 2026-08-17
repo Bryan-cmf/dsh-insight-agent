@@ -126,6 +126,52 @@ function sendJson(res: ServerResponse, status: number, value: unknown): void {
 }
 
 function apply(ctx: InsightCtx): void {
+  // ── 併發閘(P1-15):LLM 串流在 HTTP handler 內完成,多人/多標籤同時提問會
+  // 排隊佔滿連接。簡單信號量:最多 MAX_CONCURRENT 個併發,其餘排 FIFO 佇列
+  // (上限 MAX_QUEUE),等候超過 QUEUE_WAIT_MS 或佇列滿 → 429 請稍後再試。
+  const MAX_CONCURRENT = 2
+  const MAX_QUEUE = 6
+  const QUEUE_WAIT_MS = 60000
+  let active = 0
+  const queue: Array<() => void> = []
+
+  function leave(): void {
+    active -= 1
+    const next = queue.shift()
+    if (next !== undefined) next()
+  }
+
+  function acquire(): Promise<boolean> {
+    if (active < MAX_CONCURRENT) {
+      active += 1
+      return Promise.resolve(true)
+    }
+    if (queue.length >= MAX_QUEUE) return Promise.resolve(false)
+    return new Promise<boolean>((resolve) => {
+      let settled = false
+      const onTurn = (): void => {
+        if (settled) {
+          // 已逾時卻被輪到:名額直接讓給下一位,不泄漏 active 計數
+          const nxt = queue.shift()
+          if (nxt !== undefined) nxt()
+          return
+        }
+        settled = true
+        clearTimeout(timer)
+        active += 1
+        resolve(true)
+      }
+      const timer = setTimeout(() => {
+        if (settled) return
+        settled = true
+        const i = queue.indexOf(onTurn)
+        if (i >= 0) queue.splice(i, 1)
+        resolve(false)
+      }, QUEUE_WAIT_MS)
+      queue.push(onTurn)
+    })
+  }
+
   let obsTable: { get?: (id: string) => Promise<unknown> } | undefined
   let obsOpenFailed = false
   async function readObservation(sessionId: string): Promise<StoredObservation | undefined> {
@@ -175,21 +221,30 @@ function apply(ctx: InsightCtx): void {
           const obs = await readObservation(args.sessionId)
           if (obs !== undefined) obsBlock = obsContextBlock(obs)
         }
+        const granted = await acquire()
+        if (!granted) {
+          sendJson(res, 429, { error: '洞察服務繁忙(併發上限),請稍後再試。' })
+          return
+        }
         let text = ''
         let thinking = ''
         let finished = false
-        for await (const chunk of ctx.llm.stream({
-          provider: 'deepseek-official',
-          model: 'deepseek-v4-flash',
-          reasoningEffort: 'max',
-          system: SYSTEM + context + obsBlock,
-          messages: [{ id: 'ins-q-1', role: 'user', content: [{ type: 'text', text: question }], source: { kind: 'user' } }],
-          maxTokens: 2400,
-          temperature: 0.4,
-        })) {
-          if (chunk.type === 'text-delta' && typeof chunk.text === 'string') text += chunk.text
-          if (chunk.type === 'reasoning-delta' && typeof chunk.text === 'string') thinking += chunk.text
-          if (chunk.type === 'finish') finished = true
+        try {
+          for await (const chunk of ctx.llm.stream({
+            provider: 'deepseek-official',
+            model: 'deepseek-v4-flash',
+            reasoningEffort: 'max',
+            system: SYSTEM + context + obsBlock,
+            messages: [{ id: 'ins-q-1', role: 'user', content: [{ type: 'text', text: question }], source: { kind: 'user' } }],
+            maxTokens: 2400,
+            temperature: 0.4,
+          })) {
+            if (chunk.type === 'text-delta' && typeof chunk.text === 'string') text += chunk.text
+            if (chunk.type === 'reasoning-delta' && typeof chunk.text === 'string') thinking += chunk.text
+            if (chunk.type === 'finish') finished = true
+          }
+        } finally {
+          leave()
         }
         if (!finished && text === '') {
           sendJson(res, 502, { error: '模型串流中斷且無輸出' })
