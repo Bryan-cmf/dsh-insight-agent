@@ -1,0 +1,8 @@
+# @bryan-cmf/dsh-insight-agent — bundle patch layer.
+#
+# Inserted when this package is listed in a profile's `dsh.profile.bundles`.
+# The row registers the /api/insight/chat web route only — it publishes no
+# cordis service, so it sits loose (no isolate realm needed).
+- insert:
+    - id: insight-agent
+      name: '@bryan-cmf/dsh-insight-agent'
